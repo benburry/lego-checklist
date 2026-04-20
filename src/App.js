@@ -11,6 +11,8 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [checkedItems, setCheckedItems] = useState({});
+  const [preCompleteCounts, setPreCompleteCounts] = useState({});
+  const [editingInputs, setEditingInputs] = useState({});
 
   // Load set from URL on mount
   useEffect(() => {
@@ -61,7 +63,7 @@ function App() {
 
       const data = await response.json();
       allParts = [...allParts, ...data.results];
-      
+
       // Check if there's a next page
       hasMore = data.next !== null;
       page++;
@@ -110,12 +112,12 @@ function App() {
       setSetName(setData.name);
 
       const fetchedParts = await fetchAllParts(normalizedSetNum);
-      
+
       // Check if set has no parts
       if (fetchedParts.length === 0) {
         throw new Error('This set has no parts or is not a valid set number. Please try another set.');
       }
-      
+
       // Group parts by part_num + color_id and sum their quantities
       const groupedPartsMap = new Map();
       fetchedParts.forEach(part => {
@@ -129,12 +131,12 @@ function App() {
           groupedPartsMap.set(key, { ...part });
         }
       });
-      
+
       const groupedParts = Array.from(groupedPartsMap.values());
-      
+
       setParts(groupedParts);
       setCurrentSetNumber(normalizedSetNum);
-      
+
       // Update URL with set_id parameter
       const newUrl = `${window.location.pathname}?set_id=${encodeURIComponent(normalizedSetNum)}`;
       window.history.pushState({}, '', newUrl);
@@ -152,33 +154,65 @@ function App() {
     await loadSet(setNumber);
   };
 
-  const handleIncrement = (part) => {
+  const saveCount = (part, newCount) => {
     const itemKey = `${part.part.part_num}-${part.color.id}`;
     const storageKey = `lego-checklist-${currentSetNumber}-${part.part.part_num}-${part.color.id}`;
+    localStorage.setItem(storageKey, newCount.toString());
+    setCheckedItems(prev => ({ ...prev, [itemKey]: newCount }));
+  };
+
+  const handleIncrement = (part) => {
+    const itemKey = `${part.part.part_num}-${part.color.id}`;
     const currentCount = checkedItems[itemKey] || 0;
-    
     if (currentCount < part.quantity) {
-      const newCount = currentCount + 1;
-      localStorage.setItem(storageKey, newCount.toString());
-      setCheckedItems(prev => ({
-        ...prev,
-        [itemKey]: newCount
-      }));
+      saveCount(part, currentCount + 1);
     }
   };
 
   const handleDecrement = (part) => {
     const itemKey = `${part.part.part_num}-${part.color.id}`;
-    const storageKey = `lego-checklist-${currentSetNumber}-${part.part.part_num}-${part.color.id}`;
     const currentCount = checkedItems[itemKey] || 0;
-    
     if (currentCount > 0) {
-      const newCount = currentCount - 1;
-      localStorage.setItem(storageKey, newCount.toString());
-      setCheckedItems(prev => ({
-        ...prev,
-        [itemKey]: newCount
-      }));
+      saveCount(part, currentCount - 1);
+    }
+  };
+
+  const handleInputChange = (part, rawValue) => {
+    const itemKey = `${part.part.part_num}-${part.color.id}`;
+    setEditingInputs(prev => ({ ...prev, [itemKey]: rawValue }));
+  };
+
+  const handleInputBlur = (part) => {
+    const itemKey = `${part.part.part_num}-${part.color.id}`;
+    const raw = editingInputs[itemKey];
+    if (raw !== undefined) {
+      const parsed = parseInt(raw, 10);
+      saveCount(part, isNaN(parsed) ? 0 : Math.max(0, Math.min(part.quantity, parsed)));
+      setEditingInputs(prev => {
+        const next = { ...prev };
+        delete next[itemKey];
+        return next;
+      });
+    }
+  };
+
+  const handleComplete = (part) => {
+    const itemKey = `${part.part.part_num}-${part.color.id}`;
+    const currentCount = checkedItems[itemKey] || 0;
+
+    if (currentCount === part.quantity) {
+      // Undo: restore previous count
+      const restored = preCompleteCounts[itemKey] ?? 0;
+      setPreCompleteCounts(prev => {
+        const next = { ...prev };
+        delete next[itemKey];
+        return next;
+      });
+      saveCount(part, restored);
+    } else {
+      // Complete: save current count for undo, then set to full
+      setPreCompleteCounts(prev => ({ ...prev, [itemKey]: currentCount }));
+      saveCount(part, part.quantity);
     }
   };
 
@@ -301,7 +335,7 @@ function App() {
                             </p>
                           </div>
 
-                          {/* Add/Remove Buttons */}
+                          {/* Counter */}
                           <div className="flex items-center gap-3 md:ml-4">
                             <button
                               onClick={() => handleDecrement(part)}
@@ -312,9 +346,16 @@ function App() {
                               −
                             </button>
                             <div className="flex items-center gap-2">
-                              <span className="text-2xl font-bold text-gray-900">
-                                {partCheckedCount}
-                              </span>
+                              <input
+                                type="number"
+                                value={editingInputs[itemKey] ?? partCheckedCount}
+                                onChange={(e) => handleInputChange(part, e.target.value)}
+                                onBlur={() => handleInputBlur(part)}
+                                min="0"
+                                max={part.quantity}
+                                className="w-14 text-center text-2xl font-bold text-gray-900 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                                aria-label="Part count"
+                              />
                               <span className="text-2xl text-gray-400">/</span>
                               <span className="text-2xl font-bold text-gray-900">
                                 {part.quantity}
@@ -327,6 +368,17 @@ function App() {
                               aria-label="Add one"
                             >
                               +
+                            </button>
+                            <button
+                              onClick={() => handleComplete(part)}
+                              className={`w-10 h-10 flex items-center justify-center rounded-lg transition-colors font-bold text-lg ${
+                                allChecked
+                                  ? 'bg-green-600 text-white hover:bg-green-700'
+                                  : 'bg-blue-100 text-blue-700 hover:bg-blue-200'
+                              }`}
+                              aria-label={allChecked ? 'Undo complete' : 'Mark complete'}
+                            >
+                              ✓
                             </button>
                           </div>
                         </div>
@@ -389,4 +441,3 @@ function App() {
 }
 
 export default App;
-
