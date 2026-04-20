@@ -7,10 +7,17 @@ function App() {
   const [setNumber, setSetNumber] = useState('');
   const [currentSetNumber, setCurrentSetNumber] = useState('');
   const [setName, setSetName] = useState('');
+  const [rawParts, setRawParts] = useState([]);
   const [parts, setParts] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [checkedItems, setCheckedItems] = useState({});
+  const [includeSpares, setIncludeSpares] = useState(
+    () => localStorage.getItem('lego-checklist-pref-include-spares') === 'true'
+  );
+  const [includeMinifigs, setIncludeMinifigs] = useState(
+    () => localStorage.getItem('lego-checklist-pref-include-minifigs') === 'true'
+  );
 
   // Load set from URL on mount
   useEffect(() => {
@@ -24,7 +31,7 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Load checked counts from localStorage when current set changes
+  // Load checked counts from localStorage when current set or parts change
   useEffect(() => {
     if (currentSetNumber) {
       const savedCounts = {};
@@ -37,19 +44,15 @@ function App() {
     }
   }, [currentSetNumber, parts]);
 
-  const fetchAllParts = async (setNum) => {
+  const fetchAllParts = async (setNum, incMinifigs) => {
     let allParts = [];
     let page = 1;
     let hasMore = true;
 
     while (hasMore) {
       const response = await fetch(
-        `${API_BASE_URL}/lego/sets/${setNum}/parts/?page=${page}&page_size=1000`,
-        {
-          headers: {
-            'Authorization': `key ${API_KEY}`
-          }
-        }
+        `${API_BASE_URL}/lego/sets/${setNum}/parts/?page=${page}&page_size=1000&inc_minifig_parts=${incMinifigs ? 1 : 0}`,
+        { headers: { 'Authorization': `key ${API_KEY}` } }
       );
 
       if (!response.ok) {
@@ -61,13 +64,40 @@ function App() {
 
       const data = await response.json();
       allParts = [...allParts, ...data.results];
-      
-      // Check if there's a next page
       hasMore = data.next !== null;
       page++;
     }
 
     return allParts;
+  };
+
+  const groupParts = (rawParts) => {
+    const groupedPartsMap = new Map();
+    rawParts.forEach(part => {
+      const key = `${part.part.part_num}-${part.color.id}`;
+      if (groupedPartsMap.has(key)) {
+        groupedPartsMap.get(key).quantity += part.quantity;
+      } else {
+        groupedPartsMap.set(key, { ...part });
+      }
+    });
+    return Array.from(groupedPartsMap.values());
+  };
+
+  const applyFilters = (raw, incSpares) => {
+    const filtered = incSpares ? raw : raw.filter(part => !part.is_spare);
+    setParts(groupParts(filtered));
+  };
+
+  const fetchAndSetParts = async (setNum, incSpares, incMinifigs) => {
+    const fetchedParts = await fetchAllParts(setNum, incMinifigs);
+
+    if (fetchedParts.length === 0) {
+      throw new Error('This set has no parts or is not a valid set number. Please try another set.');
+    }
+
+    setRawParts(fetchedParts);
+    applyFilters(fetchedParts, incSpares);
   };
 
   const loadSet = async (setNum) => {
@@ -78,6 +108,7 @@ function App() {
 
     setLoading(true);
     setError('');
+    setRawParts([]);
     setParts([]);
     setCheckedItems({});
     setSetName('');
@@ -92,11 +123,7 @@ function App() {
       // Fetch set details to get the name
       const setResponse = await fetch(
         `${API_BASE_URL}/lego/sets/${normalizedSetNum}/`,
-        {
-          headers: {
-            'Authorization': `key ${API_KEY}`
-          }
-        }
+        { headers: { 'Authorization': `key ${API_KEY}` } }
       );
 
       if (!setResponse.ok) {
@@ -109,33 +136,9 @@ function App() {
       const setData = await setResponse.json();
       setSetName(setData.name);
 
-      const fetchedParts = await fetchAllParts(normalizedSetNum);
-      
-      // Check if set has no parts
-      if (fetchedParts.length === 0) {
-        throw new Error('This set has no parts or is not a valid set number. Please try another set.');
-      }
-      
-      // Group parts by part_num + color_id and sum their quantities
-      const groupedPartsMap = new Map();
-      fetchedParts.forEach(part => {
-        const key = `${part.part.part_num}-${part.color.id}`;
-        if (groupedPartsMap.has(key)) {
-          // Add to existing part's quantity
-          const existing = groupedPartsMap.get(key);
-          existing.quantity += part.quantity;
-        } else {
-          // First occurrence of this part/color combo
-          groupedPartsMap.set(key, { ...part });
-        }
-      });
-      
-      const groupedParts = Array.from(groupedPartsMap.values());
-      
-      setParts(groupedParts);
+      await fetchAndSetParts(normalizedSetNum, includeSpares, includeMinifigs);
+
       setCurrentSetNumber(normalizedSetNum);
-      
-      // Update URL with set_id parameter
       const newUrl = `${window.location.pathname}?set_id=${encodeURIComponent(normalizedSetNum)}`;
       window.history.pushState({}, '', newUrl);
     } catch (err) {
@@ -152,11 +155,34 @@ function App() {
     await loadSet(setNumber);
   };
 
+  const handleSpareToggle = (newValue) => {
+    setIncludeSpares(newValue);
+    localStorage.setItem('lego-checklist-pref-include-spares', newValue);
+    if (rawParts.length > 0) {
+      applyFilters(rawParts, newValue);
+    }
+  };
+
+  const handleMinifigToggle = async (newValue) => {
+    setIncludeMinifigs(newValue);
+    localStorage.setItem('lego-checklist-pref-include-minifigs', newValue);
+    if (!currentSetNumber) return;
+    setLoading(true);
+    setError('');
+    try {
+      await fetchAndSetParts(currentSetNumber, includeSpares, newValue);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleIncrement = (part) => {
     const itemKey = `${part.part.part_num}-${part.color.id}`;
     const storageKey = `lego-checklist-${currentSetNumber}-${part.part.part_num}-${part.color.id}`;
     const currentCount = checkedItems[itemKey] || 0;
-    
+
     if (currentCount < part.quantity) {
       const newCount = currentCount + 1;
       localStorage.setItem(storageKey, newCount.toString());
@@ -171,7 +197,7 @@ function App() {
     const itemKey = `${part.part.part_num}-${part.color.id}`;
     const storageKey = `lego-checklist-${currentSetNumber}-${part.part.part_num}-${part.color.id}`;
     const currentCount = checkedItems[itemKey] || 0;
-    
+
     if (currentCount > 0) {
       const newCount = currentCount - 1;
       localStorage.setItem(storageKey, newCount.toString());
@@ -211,6 +237,28 @@ function App() {
             >
               {loading ? 'Loading...' : 'Load Set'}
             </button>
+          </div>
+          <div className="flex gap-6 mt-3">
+            <label className="flex items-center gap-2 text-sm text-gray-600 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeSpares}
+                onChange={(e) => handleSpareToggle(e.target.checked)}
+                disabled={loading}
+                className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+              />
+              Include spare parts
+            </label>
+            <label className="flex items-center gap-2 text-sm text-gray-600 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeMinifigs}
+                onChange={(e) => handleMinifigToggle(e.target.checked)}
+                disabled={loading}
+                className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+              />
+              Include minifig parts
+            </label>
           </div>
         </form>
 
@@ -389,4 +437,3 @@ function App() {
 }
 
 export default App;
-
